@@ -34,6 +34,13 @@ Output goes to `~/Movies/episode-studio/<video name>/` (configurable):
 cargo run --release
 ```
 
+Or build a double-clickable app bundle:
+
+```sh
+scripts/bundle.sh            # target/Episode Studio.app
+scripts/bundle.sh --install  # also copies it to ~/Applications
+```
+
 Headless helpers, useful when tuning the scoring:
 
 ```sh
