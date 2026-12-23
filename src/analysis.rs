@@ -226,11 +226,24 @@ pub fn add_manual(analysis: &mut Analysis, dir: &Path, t: f64, hw: bool) -> Resu
 }
 
 pub fn render_thumbnail(dir: &Path, analysis: &Analysis) -> Result<RgbImage> {
+    let fitted = load_fitted(&selected_frame_path(dir, analysis)?)?;
+    render_fitted(dir, &fitted, &analysis.enhance)
+}
+
+pub fn selected_frame_path(dir: &Path, analysis: &Analysis) -> Result<PathBuf> {
     let c = analysis.candidates.get(analysis.selected).context("no candidate selected")?;
-    let src = image::open(dir.join(&c.frame_file))
-        .with_context(|| format!("cannot open {}", c.frame_file))?
-        .to_rgb8();
-    let thumb = enhance::enhance(&src, &analysis.enhance);
+    Ok(dir.join(&c.frame_file))
+}
+
+/// Loads a full-resolution candidate frame and fits it to the thumbnail size.
+pub fn load_fitted(frame: &Path) -> Result<RgbImage> {
+    let src = image::open(frame).with_context(|| format!("cannot open {}", frame.display()))?.to_rgb8();
+    Ok(enhance::fit_16_9(&src))
+}
+
+/// Applies the sanitize step to an already fitted frame and writes thumbnail.jpg.
+pub fn render_fitted(dir: &Path, fitted: &RgbImage, params: &EnhanceParams) -> Result<RgbImage> {
+    let thumb = enhance::enhance_fitted(fitted, params);
     save_jpeg(&thumb, &dir.join(THUMBNAIL_FILE), 92)?;
     Ok(thumb)
 }

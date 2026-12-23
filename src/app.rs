@@ -41,9 +41,20 @@ enum Msg {
     Videos(Result<Vec<VideoEntry>, String>),
     Progress(Progress),
     AnalysisDone(PathBuf, Result<Analysis, String>),
-    Rendered(PathBuf, Result<(Analysis, ColorImage), String>),
+    Rendered(PathBuf, Result<Rendered, String>),
     Texture(String, ColorImage),
     ThumbTexture(PathBuf, ColorImage),
+}
+
+struct Rendered {
+    analysis: Analysis,
+    image: ColorImage,
+    /// Fitted source frame, cached so the next slider change skips disk + resize
+    fitted: (PathBuf, Arc<image::RgbImage>),
+}
+
+fn to_color_image(img: &image::RgbImage) -> ColorImage {
+    ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw())
 }
 
 struct Job {
@@ -89,6 +100,7 @@ pub struct App {
     thumb: Option<TextureHandle>,
     rendering: bool,
     render_pending: bool,
+    fitted: Option<(PathBuf, Arc<image::RgbImage>)>,
 
     manual_ts: String,
     status: String,
@@ -115,6 +127,7 @@ impl App {
             thumb: None,
             rendering: false,
             render_pending: false,
+            fitted: None,
             manual_ts: String::new(),
             status: String::new(),
         };
@@ -239,11 +252,18 @@ impl App {
         }
         self.rendering = true;
         let dir = self.out_dir(&a.video);
+        let cached = self.fitted.clone();
         self.spawn(move |tx| {
-            let res = analysis::render_thumbnail(&dir, &a).and_then(|img| {
+            let res = (|| {
+                let frame = analysis::selected_frame_path(&dir, &a)?;
+                let fitted = match cached {
+                    Some((p, img)) if p == frame => img,
+                    _ => Arc::new(analysis::load_fitted(&frame)?),
+                };
+                let img = analysis::render_fitted(&dir, &fitted, &a.enhance)?;
                 a.save(&dir)?;
-                Ok((a.clone(), ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw())))
-            });
+                Ok::<_, anyhow::Error>(Rendered { image: to_color_image(&img), analysis: a.clone(), fitted: (frame, fitted) })
+            })();
             let _ = tx.send(Msg::Rendered(a.video.clone(), res.map_err(|e| e.to_string())));
         });
     }
@@ -263,12 +283,14 @@ impl App {
         let dir = self.out_dir(&a.video);
         let hw = self.cfg.settings.hwaccel;
         self.spawn(move |tx| {
-            let res = analysis::add_manual(&mut a, &dir, t, hw)
-                .and_then(|_| analysis::render_thumbnail(&dir, &a))
-                .and_then(|img| {
-                    a.save(&dir)?;
-                    Ok((a.clone(), ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw())))
-                });
+            let res = (|| {
+                analysis::add_manual(&mut a, &dir, t, hw)?;
+                let frame = analysis::selected_frame_path(&dir, &a)?;
+                let fitted = Arc::new(analysis::load_fitted(&frame)?);
+                let img = analysis::render_fitted(&dir, &fitted, &a.enhance)?;
+                a.save(&dir)?;
+                Ok::<_, anyhow::Error>(Rendered { image: to_color_image(&img), analysis: a.clone(), fitted: (frame, fitted) })
+            })();
             let _ = tx.send(Msg::Rendered(a.video.clone(), res.map_err(|e| e.to_string())));
         });
     }
@@ -343,12 +365,17 @@ impl App {
                 Msg::Rendered(video, res) => {
                     self.rendering = false;
                     match res {
-                        Ok((a, img)) => {
+                        Ok(r) => {
                             if self.selected.as_ref() == Some(&video) {
-                                // Keep slider values the user may have moved meanwhile
-                                let enhance = self.analysis.as_ref().map(|x| x.enhance).unwrap_or(a.enhance);
-                                self.analysis = Some(Analysis { enhance, ..a });
-                                self.thumb = Some(self.ctx.load_texture("thumb", img, TextureOptions::LINEAR));
+                                // The UI state is newer than the render (the user may have moved a
+                                // slider or picked another frame meanwhile). Only adopt the render's
+                                // state when it added a manual candidate.
+                                let grew = self.analysis.as_ref().is_none_or(|cur| cur.candidates.len() < r.analysis.candidates.len());
+                                if grew {
+                                    self.analysis = Some(r.analysis);
+                                }
+                                self.thumb = Some(self.ctx.load_texture("thumb", r.image, TextureOptions::LINEAR));
+                                self.fitted = Some(r.fitted);
                             }
                             if self.status.starts_with("Grabbing") {
                                 self.status.clear();
@@ -499,12 +526,11 @@ impl App {
 
         ui.add_space(8.0);
         ui.label(RichText::new("Sanitize").strong());
+        // Re-render live on every change; rerender() coalesces bursts into at
+        // most one render in flight plus one queued with the latest values.
         let mut changed = false;
-        let mut done_dragging = false;
         let mut slider = |ui: &mut egui::Ui, v: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str| {
-            let r = ui.add(egui::Slider::new(v, range).text(label));
-            changed |= r.changed();
-            done_dragging |= r.drag_stopped() || (r.changed() && !r.dragged());
+            changed |= ui.add(egui::Slider::new(v, range).text(label)).changed();
         };
         slider(ui, &mut a.enhance.saturation, 0.5..=2.0, "Saturation");
         slider(ui, &mut a.enhance.contrast, 0.5..=2.0, "Contrast");
@@ -519,7 +545,7 @@ impl App {
                 self.cfg.enhance = a.enhance;
             }
         });
-        if changed && done_dragging {
+        if changed {
             actions.push(Action::Rerender);
         }
 

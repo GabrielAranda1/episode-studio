@@ -23,8 +23,10 @@ impl Default for EnhanceParams {
     }
 }
 
-pub fn enhance(src: &RgbImage, p: &EnhanceParams) -> RgbImage {
-    let mut img = fit_16_9(src);
+/// Runs the color/sharpen steps on a frame already fitted to 1280x720. The UI
+/// keeps the fitted frame in memory so slider changes re-render in milliseconds.
+pub fn enhance_fitted(fitted: &RgbImage, p: &EnhanceParams) -> RgbImage {
+    let mut img = fitted.clone();
     autocontrast(&mut img, p.autocontrast_cutoff);
     contrast(&mut img, p.contrast);
     saturation(&mut img, p.saturation);
@@ -33,7 +35,7 @@ pub fn enhance(src: &RgbImage, p: &EnhanceParams) -> RgbImage {
 
 /// Center-crops to 16:9 and resizes to 1280x720 with Lanczos. Downscaling from
 /// the full-resolution source alone adds a lot of perceived sharpness.
-fn fit_16_9(src: &RgbImage) -> RgbImage {
+pub fn fit_16_9(src: &RgbImage) -> RgbImage {
     let (w, h) = (src.width() as f64, src.height() as f64);
     let target = THUMB_W as f64 / THUMB_H as f64;
     let (cw, ch) = if w / h > target { (h * target, h) } else { (w, w / target) };
