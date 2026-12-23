@@ -3,6 +3,7 @@
 
 use crate::analysis::{self, Analysis, Progress, Settings};
 use crate::enhance::EnhanceParams;
+use crate::series::{self, SeriesConfig, SeriesStore};
 use crate::video::{self, VideoEntry, fmt_size, fmt_ts};
 use egui::{Color32, ColorImage, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,12 @@ fn to_color_image(img: &image::RgbImage) -> ColorImage {
     ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw())
 }
 
+/// Recordings that share a name apart from the trailing part number.
+struct Group {
+    key: String,
+    episodes: Vec<(Option<u32>, VideoEntry)>,
+}
+
 struct Job {
     video: PathBuf,
     cancel: Arc<AtomicBool>,
@@ -68,6 +75,9 @@ struct Job {
 
 enum Action {
     Select(PathBuf),
+    SelectSeries(String),
+    SaveSeries,
+    Copy(String, &'static str),
     Analyze,
     Cancel,
     PickCandidate(usize),
@@ -104,12 +114,17 @@ pub struct App {
 
     manual_ts: String,
     status: String,
+
+    series: SeriesStore,
+    selected_series: Option<String>,
+    preview_part: Option<u32>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg: Config = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         let (tx, rx) = channel();
+        let series = SeriesStore::load(&cfg.output_dir);
         let mut app = Self {
             cfg,
             tx,
@@ -130,6 +145,9 @@ impl App {
             fitted: None,
             manual_ts: String::new(),
             status: String::new(),
+            series,
+            selected_series: None,
+            preview_part: None,
         };
         app.refresh_videos();
         // `--select <path>` opens with a recording selected (handy for scripting/screenshots)
@@ -403,7 +421,23 @@ impl App {
 
     fn apply(&mut self, action: Action) {
         match action {
-            Action::Select(p) => self.select(p),
+            Action::Select(p) => {
+                self.selected_series = None;
+                self.select(p);
+            }
+            Action::SelectSeries(key) => {
+                self.preview_part = None;
+                self.selected_series = Some(key);
+            }
+            Action::SaveSeries => {
+                if let Err(e) = self.series.save(&self.cfg.output_dir) {
+                    self.status = format!("Could not save series: {e}");
+                }
+            }
+            Action::Copy(text, what) => {
+                self.ctx.copy_text(text);
+                self.status = format!("Copied {what} to the clipboard");
+            }
             Action::Analyze => self.start_analysis(),
             Action::Cancel => {
                 if let Some(job) = &mut self.job {
@@ -432,6 +466,7 @@ impl App {
             Action::ChooseOutput => {
                 if let Some(d) = rfd::FileDialog::new().set_directory(&self.cfg.output_dir).pick_folder() {
                     self.cfg.output_dir = d;
+                    self.series = SeriesStore::load(&self.cfg.output_dir);
                     self.update_analyzed();
                     if let Some(sel) = self.selected.take() {
                         self.select(sel);
@@ -478,24 +513,160 @@ impl App {
         }
 
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for v in &self.videos {
-                let selected = self.selected.as_ref() == Some(&v.path);
-                let analyzing = self.job.as_ref().is_some_and(|j| j.video == v.path);
-                let mark = if analyzing {
-                    "◌ "
-                } else if self.analyzed.contains(&v.path) {
-                    "✔ "
-                } else {
-                    "   "
-                };
-                let text = RichText::new(format!("{mark}{}", v.name));
-                let resp = ui.selectable_label(selected, text).on_hover_text(fmt_size(v.size));
-                if resp.clicked() {
-                    actions.push(Action::Select(v.path.clone()));
+            for g in self.groups() {
+                let cfg = self.series.series.get(&g.key);
+                let is_sel = self.selected_series.as_ref() == Some(&g.key);
+                let finished = cfg.is_some_and(|c| c.final_part.is_some());
+                let header = format!(
+                    "{}  ({}{})",
+                    series::title_case(&g.key),
+                    g.episodes.len(),
+                    if finished { " · finished" } else { "" }
+                );
+                if ui.selectable_label(is_sel, RichText::new(header).strong())
+                    .on_hover_text("Edit the title and description shared by this series")
+                    .clicked()
+                {
+                    actions.push(Action::SelectSeries(g.key.clone()));
                 }
-                ui.label(RichText::new(format!("      {}", fmt_size(v.size))).small().weak());
+                for (part, v) in &g.episodes {
+                    let selected = self.selected.as_ref() == Some(&v.path) && self.selected_series.is_none();
+                    let analyzing = self.job.as_ref().is_some_and(|j| j.video == v.path);
+                    let mark = if analyzing {
+                        "◌"
+                    } else if self.analyzed.contains(&v.path) {
+                        "✔"
+                    } else {
+                        "  "
+                    };
+                    let label = match part {
+                        Some(n) => format!("    {mark} Part {n}  ·  {}", v.name),
+                        None => format!("    {mark} {}", v.name),
+                    };
+                    let resp = ui.selectable_label(selected, label).on_hover_text(fmt_size(v.size));
+                    if resp.clicked() {
+                        actions.push(Action::Select(v.path.clone()));
+                    }
+                }
+                ui.add_space(6.0);
             }
         });
+    }
+
+    /// Groups the listed recordings into series. Series keep the listing order
+    /// (most recently modified first); parts are sorted by number.
+    fn groups(&self) -> Vec<Group> {
+        let mut groups: Vec<Group> = Vec::new();
+        for v in &self.videos {
+            let (key, part) = series::parse_name(&v.name);
+            match groups.iter_mut().find(|g| g.key == key) {
+                Some(g) => g.episodes.push((part, v.clone())),
+                None => groups.push(Group { key, episodes: vec![(part, v.clone())] }),
+            }
+        }
+        for g in &mut groups {
+            g.episodes.sort_by_key(|(p, _)| p.unwrap_or(0));
+        }
+        groups
+    }
+
+    fn series_panel(&mut self, ui: &mut egui::Ui, key: &str, actions: &mut Vec<Action>) {
+        let Some(group) = self.groups().into_iter().find(|g| g.key == key) else {
+            ui.label("This series has no recordings in the current folder.");
+            return;
+        };
+        let parts: Vec<u32> = group.episodes.iter().filter_map(|(p, _)| *p).collect();
+        let cfg = self.series.series.entry(key.to_string()).or_insert_with(|| SeriesConfig::new_for(key));
+        let before = cfg.clone();
+
+        ui.heading(format!("{}  ·  {} recordings", series::title_case(key), group.episodes.len()));
+        ui.label(RichText::new("Every part uses the same title and description; only the part number changes.").weak());
+        ui.add_space(8.0);
+
+        egui::Grid::new("series_form").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+            ui.label("Title");
+            ui.add(egui::TextEdit::singleline(&mut cfg.title_template)
+                .hint_text("Game Name - Parte {n}")
+                .desired_width(f32::INFINITY));
+            ui.end_row();
+
+            ui.label("Final part");
+            ui.horizontal(|ui| {
+                let text = cfg.final_part.map_or("Not finished yet".to_string(), |p| format!("Part {p}"));
+                egui::ComboBox::from_id_salt("final_part").selected_text(text).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut cfg.final_part, None, "Not finished yet");
+                    for p in &parts {
+                        ui.selectable_value(&mut cfg.final_part, Some(*p), format!("Part {p}"));
+                    }
+                });
+                ui.label("label");
+                ui.add(egui::TextEdit::singleline(&mut cfg.final_label).desired_width(90.0));
+            });
+            ui.end_row();
+
+            ui.label("Description");
+            ui.add(egui::TextEdit::multiline(&mut cfg.description_template)
+                .hint_text("Shared description. Use {n} for the part number.")
+                .desired_rows(10)
+                .desired_width(f32::INFINITY));
+            ui.end_row();
+        });
+        ui.label(RichText::new(
+            "Placeholders: {n} part number · {final} final label (empty on other parts; if the title has no {final}, \" - FINAL\" is appended on the final part) · {title} rendered title (description only)",
+        ).small().weak());
+
+        let cfg = cfg.clone();
+        if cfg != before {
+            actions.push(Action::SaveSeries);
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new("Titles").strong());
+        egui::Grid::new("series_preview").num_columns(4).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+            for (part, v) in &group.episodes {
+                let title = cfg.title(*part);
+                let desc = cfg.description(*part);
+                let issues = series::validate(&title, &desc);
+                ui.label(part.map_or("-".into(), |p| format!("Part {p}")));
+                ui.label(RichText::new(&v.name).weak());
+                let t = ui.label(RichText::new(&title).strong());
+                if *part == self.preview_part.or(parts.first().copied()) {
+                    t.highlight();
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}/{}", title.chars().count(), series::TITLE_MAX)).small().weak());
+                    if !issues.is_empty() {
+                        ui.colored_label(Color32::LIGHT_RED, issues.join("; "));
+                    }
+                    if ui.small_button("Preview").clicked() {
+                        self.preview_part = *part;
+                    }
+                });
+                ui.end_row();
+            }
+        });
+
+        let part = self.preview_part.or(parts.first().copied());
+        ui.add_space(10.0);
+        ui.label(RichText::new(format!(
+            "Description preview{}",
+            part.map_or(String::new(), |p| format!(" · Part {p}"))
+        )).strong());
+        let desc = cfg.description(part);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(if desc.is_empty() { RichText::new("(empty)").weak() } else { RichText::new(&desc) });
+        });
+        ui.label(RichText::new(format!("{}/{} chars", desc.chars().count(), series::DESCRIPTION_MAX)).small().weak());
+    }
+
+    /// Title/description of the selected recording, rendered from its series.
+    fn episode_metadata(&self, video: &Path) -> Option<(String, Option<u32>, String, String)> {
+        let name = video.file_name()?.to_string_lossy();
+        let (key, part) = series::parse_name(&name);
+        let cfg = self.series.get_or_default(&key);
+        Some((key, part, cfg.title(part), cfg.description(part)))
     }
 
     fn thumbnail_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -567,6 +738,10 @@ impl App {
     }
 
     fn main_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        if let Some(key) = self.selected_series.clone() {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.series_panel(ui, &key, actions));
+            return;
+        }
         let Some(video) = self.selected.clone() else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Pick a recording on the left").weak()));
             return;
@@ -596,6 +771,32 @@ impl App {
                 ui.label(RichText::new("Another video is being analyzed").weak());
             }
         });
+
+        if let Some((key, _part, title, desc)) = self.episode_metadata(&video) {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&title).strong().size(16.0));
+                    if ui.small_button("Copy title").clicked() {
+                        actions.push(Action::Copy(title.clone(), "title"));
+                    }
+                    if ui.small_button("Copy description").clicked() {
+                        actions.push(Action::Copy(desc.clone(), "description"));
+                    }
+                    if ui.small_button("Edit series").clicked() {
+                        actions.push(Action::SelectSeries(key.clone()));
+                    }
+                });
+                let issues = series::validate(&title, &desc);
+                if !issues.is_empty() {
+                    ui.colored_label(Color32::LIGHT_RED, issues.join("; "));
+                }
+                if !desc.is_empty() {
+                    egui::CollapsingHeader::new("Description").id_salt("ep_desc").show(ui, |ui| ui.label(&desc));
+                }
+            });
+        }
 
         egui::CollapsingHeader::new("Analysis settings").show(ui, |ui| {
             let s = &mut self.cfg.settings;

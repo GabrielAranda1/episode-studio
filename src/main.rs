@@ -3,6 +3,7 @@ mod app;
 mod enhance;
 mod scoring;
 mod select;
+mod series;
 mod video;
 
 use std::path::PathBuf;
