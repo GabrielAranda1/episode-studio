@@ -1,0 +1,740 @@
+//! Desktop UI: pick a recording from the share, run the analysis, browse the
+//! ranked candidates and choose/tune the final thumbnail.
+
+use crate::analysis::{self, Analysis, Progress, Settings};
+use crate::enhance::EnhanceParams;
+use crate::video::{self, VideoEntry, fmt_size, fmt_ts};
+use egui::{Color32, ColorImage, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+const ACCENT: Color32 = Color32::from_rgb(255, 170, 40);
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub source_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub share_url: String,
+    pub settings: Settings,
+    pub enhance: EnhanceParams,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            source_dir: crate::default_source_dir(),
+            output_dir: crate::default_output_dir(),
+            share_url: "smb://gabriel-desktop.local/Shared".into(),
+            settings: Settings::default(),
+            enhance: EnhanceParams::default(),
+        }
+    }
+}
+
+enum Msg {
+    Videos(Result<Vec<VideoEntry>, String>),
+    Progress(Progress),
+    AnalysisDone(PathBuf, Result<Analysis, String>),
+    Rendered(PathBuf, Result<(Analysis, ColorImage), String>),
+    Texture(String, ColorImage),
+    ThumbTexture(PathBuf, ColorImage),
+}
+
+struct Job {
+    video: PathBuf,
+    cancel: Arc<AtomicBool>,
+    stage: String,
+    done: usize,
+    total: usize,
+    started: Instant,
+}
+
+enum Action {
+    Select(PathBuf),
+    Analyze,
+    Cancel,
+    PickCandidate(usize),
+    UseTimestamp,
+    Rerender,
+    Refresh,
+    Mount,
+    ChooseSource,
+    ChooseOutput,
+    Reveal(PathBuf),
+}
+
+pub struct App {
+    cfg: Config,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    ctx: egui::Context,
+
+    videos: Vec<VideoEntry>,
+    videos_error: Option<String>,
+    listing: bool,
+    analyzed: HashSet<PathBuf>,
+
+    selected: Option<PathBuf>,
+    analysis: Option<Analysis>,
+    job: Option<Job>,
+
+    textures: HashMap<String, TextureHandle>,
+    requested: HashSet<String>,
+    thumb: Option<TextureHandle>,
+    rendering: bool,
+    render_pending: bool,
+
+    manual_ts: String,
+    status: String,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let cfg: Config = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let (tx, rx) = channel();
+        let mut app = Self {
+            cfg,
+            tx,
+            rx,
+            ctx: cc.egui_ctx.clone(),
+            videos: Vec::new(),
+            videos_error: None,
+            listing: false,
+            analyzed: HashSet::new(),
+            selected: None,
+            analysis: None,
+            job: None,
+            textures: HashMap::new(),
+            requested: HashSet::new(),
+            thumb: None,
+            rendering: false,
+            render_pending: false,
+            manual_ts: String::new(),
+            status: String::new(),
+        };
+        app.refresh_videos();
+        // `--select <path>` opens with a recording selected (handy for scripting/screenshots)
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(i) = args.iter().position(|a| a == "--select") {
+            if let Some(p) = args.get(i + 1) {
+                app.select(PathBuf::from(p));
+            }
+        }
+        app
+    }
+
+    fn out_dir(&self, video: &Path) -> PathBuf {
+        analysis::out_dir(&self.cfg.output_dir, video)
+    }
+
+    /// Runs `f` on a background thread and wakes the UI when it posts a message.
+    fn spawn(&self, f: impl FnOnce(&Sender<Msg>) + Send + 'static) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            f(&tx);
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_videos(&mut self) {
+        self.listing = true;
+        let dir = self.cfg.source_dir.clone();
+        // Listing a network share can block for a while, so never on the UI thread
+        self.spawn(move |tx| {
+            let _ = tx.send(Msg::Videos(video::list_videos(&dir).map_err(|e| e.to_string())));
+        });
+    }
+
+    fn update_analyzed(&mut self) {
+        self.analyzed = self
+            .videos
+            .iter()
+            .filter(|v| Analysis::exists(&self.out_dir(&v.path)))
+            .map(|v| v.path.clone())
+            .collect();
+    }
+
+    fn select(&mut self, path: PathBuf) {
+        if self.selected.as_ref() == Some(&path) {
+            return;
+        }
+        self.analysis = Analysis::load(&self.out_dir(&path)).ok();
+        self.thumb = None;
+        self.manual_ts.clear();
+        if self.analysis.is_some() {
+            self.load_thumb_texture(&path);
+        }
+        self.selected = Some(path);
+    }
+
+    fn load_thumb_texture(&self, video: &Path) {
+        let file = self.out_dir(video).join(analysis::THUMBNAIL_FILE);
+        let video = video.to_path_buf();
+        self.spawn(move |tx| {
+            if let Ok(img) = image::open(&file) {
+                let img = img.to_rgb8();
+                let ci = ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
+                let _ = tx.send(Msg::ThumbTexture(video, ci));
+            }
+        });
+    }
+
+    fn request_texture(&mut self, file: &Path) {
+        let key = file.to_string_lossy().into_owned();
+        if self.textures.contains_key(&key) || !self.requested.insert(key.clone()) {
+            return;
+        }
+        let file = file.to_path_buf();
+        self.spawn(move |tx| {
+            if let Ok(img) = image::open(&file) {
+                let img = img.to_rgb8();
+                let ci = ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
+                let _ = tx.send(Msg::Texture(key, ci));
+            }
+        });
+    }
+
+    fn start_analysis(&mut self) {
+        let Some(video) = self.selected.clone() else { return };
+        if self.job.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job {
+            video: video.clone(),
+            cancel: cancel.clone(),
+            stage: "Starting".into(),
+            done: 0,
+            total: 0,
+            started: Instant::now(),
+        });
+        self.status.clear();
+        let (out, settings, enhance) = (self.cfg.output_dir.clone(), self.cfg.settings.clone(), self.cfg.enhance);
+        let ctx = self.ctx.clone();
+        self.spawn(move |tx| {
+            let progress_tx = std::sync::Mutex::new(tx.clone());
+            let on_progress = |p: Progress| {
+                let _ = progress_tx.lock().unwrap().send(Msg::Progress(p));
+                ctx.request_repaint();
+            };
+            let res = analysis::run(&video, &out, &settings, enhance, &cancel, &on_progress);
+            let _ = tx.send(Msg::AnalysisDone(video, res.map_err(|e| e.to_string())));
+        });
+    }
+
+    /// Re-renders the thumbnail for the current analysis state on a worker thread.
+    /// If a render is already running, one more is queued with the latest state.
+    fn rerender(&mut self) {
+        let Some(a) = self.analysis.clone() else { return };
+        if self.rendering {
+            self.render_pending = true;
+            return;
+        }
+        self.rendering = true;
+        let dir = self.out_dir(&a.video);
+        self.spawn(move |tx| {
+            let res = analysis::render_thumbnail(&dir, &a).and_then(|img| {
+                a.save(&dir)?;
+                Ok((a.clone(), ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw())))
+            });
+            let _ = tx.send(Msg::Rendered(a.video.clone(), res.map_err(|e| e.to_string())));
+        });
+    }
+
+    fn use_timestamp(&mut self) {
+        let Some(t) = video::parse_ts(&self.manual_ts) else {
+            self.status = format!("Invalid timestamp: {}", self.manual_ts);
+            return;
+        };
+        let Some(mut a) = self.analysis.clone() else { return };
+        if self.rendering {
+            self.status = "Wait for the current render to finish".into();
+            return;
+        }
+        self.rendering = true;
+        self.status = format!("Grabbing frame at {}", fmt_ts(t));
+        let dir = self.out_dir(&a.video);
+        let hw = self.cfg.settings.hwaccel;
+        self.spawn(move |tx| {
+            let res = analysis::add_manual(&mut a, &dir, t, hw)
+                .and_then(|_| analysis::render_thumbnail(&dir, &a))
+                .and_then(|img| {
+                    a.save(&dir)?;
+                    Ok((a.clone(), ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw())))
+                });
+            let _ = tx.send(Msg::Rendered(a.video.clone(), res.map_err(|e| e.to_string())));
+        });
+    }
+
+    fn mount_share(&mut self) {
+        let url = self.cfg.share_url.clone();
+        let dir = self.cfg.source_dir.clone();
+        self.status = format!("Mounting {url}");
+        self.listing = true;
+        // Finder handles auth through the Keychain; poll until the folder shows up
+        self.spawn(move |tx| {
+            let _ = std::process::Command::new("open").arg(&url).status();
+            for _ in 0..30 {
+                if dir.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let _ = tx.send(Msg::Videos(video::list_videos(&dir).map_err(|e| e.to_string())));
+        });
+    }
+
+    fn handle_messages(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Videos(res) => {
+                    self.listing = false;
+                    match res {
+                        Ok(v) => {
+                            self.videos = v;
+                            self.videos_error = None;
+                            self.update_analyzed();
+                        }
+                        Err(e) => {
+                            self.videos.clear();
+                            self.videos_error = Some(e);
+                        }
+                    }
+                }
+                Msg::Progress(p) => {
+                    if let Some(job) = &mut self.job {
+                        match p {
+                            Progress::Stage(s) => job.stage = s,
+                            Progress::Sampled { done, total } => {
+                                job.stage = "Sampling frames".into();
+                                job.done = done;
+                                job.total = total;
+                            }
+                        }
+                    }
+                }
+                Msg::AnalysisDone(video, res) => {
+                    self.job = None;
+                    match res {
+                        Ok(a) => {
+                            self.status = format!(
+                                "Analyzed {} frames in {:.0}s",
+                                a.sampled, a.elapsed_secs
+                            );
+                            self.analyzed.insert(video.clone());
+                            // Previews are rewritten on every run; drop stale textures
+                            self.textures.clear();
+                            self.requested.clear();
+                            if self.selected.as_ref() == Some(&video) {
+                                self.analysis = Some(a);
+                                self.load_thumb_texture(&video);
+                            }
+                        }
+                        Err(e) => self.status = format!("Analysis failed: {e}"),
+                    }
+                }
+                Msg::Rendered(video, res) => {
+                    self.rendering = false;
+                    match res {
+                        Ok((a, img)) => {
+                            if self.selected.as_ref() == Some(&video) {
+                                // Keep slider values the user may have moved meanwhile
+                                let enhance = self.analysis.as_ref().map(|x| x.enhance).unwrap_or(a.enhance);
+                                self.analysis = Some(Analysis { enhance, ..a });
+                                self.thumb = Some(self.ctx.load_texture("thumb", img, TextureOptions::LINEAR));
+                            }
+                            if self.status.starts_with("Grabbing") {
+                                self.status.clear();
+                            }
+                        }
+                        Err(e) => self.status = format!("Render failed: {e}"),
+                    }
+                    if self.render_pending {
+                        self.render_pending = false;
+                        self.rerender();
+                    }
+                }
+                Msg::Texture(key, img) => {
+                    let tex = self.ctx.load_texture(&key, img, TextureOptions::LINEAR);
+                    self.textures.insert(key, tex);
+                }
+                Msg::ThumbTexture(video, img) => {
+                    if self.selected.as_ref() == Some(&video) {
+                        self.thumb = Some(self.ctx.load_texture("thumb", img, TextureOptions::LINEAR));
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Select(p) => self.select(p),
+            Action::Analyze => self.start_analysis(),
+            Action::Cancel => {
+                if let Some(job) = &mut self.job {
+                    job.cancel.store(true, Ordering::Relaxed);
+                    job.stage = "Cancelling".into();
+                }
+            }
+            Action::PickCandidate(i) => {
+                if let Some(a) = &mut self.analysis {
+                    if i < a.candidates.len() && a.selected != i {
+                        a.selected = i;
+                        self.rerender();
+                    }
+                }
+            }
+            Action::UseTimestamp => self.use_timestamp(),
+            Action::Rerender => self.rerender(),
+            Action::Refresh => self.refresh_videos(),
+            Action::Mount => self.mount_share(),
+            Action::ChooseSource => {
+                if let Some(d) = rfd::FileDialog::new().set_directory(&self.cfg.source_dir).pick_folder() {
+                    self.cfg.source_dir = d;
+                    self.refresh_videos();
+                }
+            }
+            Action::ChooseOutput => {
+                if let Some(d) = rfd::FileDialog::new().set_directory(&self.cfg.output_dir).pick_folder() {
+                    self.cfg.output_dir = d;
+                    self.update_analyzed();
+                    if let Some(sel) = self.selected.take() {
+                        self.select(sel);
+                    }
+                }
+            }
+            Action::Reveal(p) => {
+                let _ = std::process::Command::new("open").arg("-R").arg(p).spawn();
+            }
+        }
+    }
+
+    fn videos_panel(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.add_space(6.0);
+        ui.heading("Recordings");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(self.cfg.source_dir.to_string_lossy()).small().weak());
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Change folder").clicked() {
+                actions.push(Action::ChooseSource);
+            }
+            if ui.add_enabled(!self.listing, egui::Button::new("Refresh")).clicked() {
+                actions.push(Action::Refresh);
+            }
+            if self.listing {
+                ui.spinner();
+            }
+        });
+        ui.separator();
+
+        if let Some(err) = &self.videos_error {
+            ui.colored_label(Color32::LIGHT_RED, "Folder not available");
+            ui.label(RichText::new(err).small().weak());
+            ui.add_space(4.0);
+            if ui.add_enabled(!self.listing, egui::Button::new("Mount network share")).clicked() {
+                actions.push(Action::Mount);
+            }
+            ui.label(RichText::new(&self.cfg.share_url).small().weak());
+            return;
+        }
+        if self.videos.is_empty() && !self.listing {
+            ui.label("No videos found in this folder.");
+        }
+
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for v in &self.videos {
+                let selected = self.selected.as_ref() == Some(&v.path);
+                let analyzing = self.job.as_ref().is_some_and(|j| j.video == v.path);
+                let mark = if analyzing {
+                    "◌ "
+                } else if self.analyzed.contains(&v.path) {
+                    "✔ "
+                } else {
+                    "   "
+                };
+                let text = RichText::new(format!("{mark}{}", v.name));
+                let resp = ui.selectable_label(selected, text).on_hover_text(fmt_size(v.size));
+                if resp.clicked() {
+                    actions.push(Action::Select(v.path.clone()));
+                }
+                ui.label(RichText::new(format!("      {}", fmt_size(v.size))).small().weak());
+            }
+        });
+    }
+
+    fn thumbnail_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.add_space(6.0);
+        ui.heading("Thumbnail");
+        let Some(a) = &mut self.analysis else {
+            ui.label(RichText::new("Run an analysis to get a thumbnail.").weak());
+            return;
+        };
+
+        let w = ui.available_width();
+        let size = Vec2::new(w, w * 9.0 / 16.0);
+        if let Some(tex) = &self.thumb {
+            ui.add(egui::Image::new((tex.id(), size)).corner_radius(4));
+        } else {
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect_filled(rect, 4, Color32::from_gray(30));
+        }
+        ui.horizontal(|ui| {
+            if let Some(c) = a.candidates.get(a.selected) {
+                let src = if c.manual { "manual" } else if a.selected == 0 { "auto (#1)" } else { "picked" };
+                ui.label(format!("{} · {}", fmt_ts(c.t), src));
+            }
+            if self.rendering {
+                ui.spinner();
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Sanitize").strong());
+        let mut changed = false;
+        let mut done_dragging = false;
+        let mut slider = |ui: &mut egui::Ui, v: &mut f32, range: std::ops::RangeInclusive<f32>, label: &str| {
+            let r = ui.add(egui::Slider::new(v, range).text(label));
+            changed |= r.changed();
+            done_dragging |= r.drag_stopped() || (r.changed() && !r.dragged());
+        };
+        slider(ui, &mut a.enhance.saturation, 0.5..=2.0, "Saturation");
+        slider(ui, &mut a.enhance.contrast, 0.5..=2.0, "Contrast");
+        slider(ui, &mut a.enhance.sharpen, 0.0..=250.0, "Sharpen %");
+        slider(ui, &mut a.enhance.autocontrast_cutoff, 0.0..=5.0, "Auto-levels clip %");
+        ui.horizontal(|ui| {
+            if ui.button("Reset").clicked() {
+                a.enhance = EnhanceParams::default();
+                actions.push(Action::Rerender);
+            }
+            if ui.button("Save as default").on_hover_text("Use these values for new analyses").clicked() {
+                self.cfg.enhance = a.enhance;
+            }
+        });
+        if changed && done_dragging {
+            actions.push(Action::Rerender);
+        }
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Use a specific moment").strong());
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.manual_ts).hint_text("HH:MM:SS").desired_width(90.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.add_enabled(!self.rendering, egui::Button::new("Grab frame")).clicked() || enter {
+                actions.push(Action::UseTimestamp);
+            }
+        });
+
+        ui.add_space(8.0);
+        let thumb_path = analysis::out_dir(&self.cfg.output_dir, &a.video).join(analysis::THUMBNAIL_FILE);
+        if ui.button("Reveal thumbnail in Finder").clicked() {
+            actions.push(Action::Reveal(thumb_path));
+        }
+    }
+
+    fn main_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(video) = self.selected.clone() else {
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Pick a recording on the left").weak()));
+            return;
+        };
+        let name = video.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        ui.horizontal(|ui| {
+            ui.heading(&name);
+            if let Some(a) = &self.analysis {
+                ui.label(RichText::new(format!(
+                    "{} · {}x{} · {} frames sampled",
+                    fmt_ts(a.duration), a.width, a.height, a.sampled
+                )).weak());
+            }
+        });
+
+        let running_here = self.job.as_ref().is_some_and(|j| j.video == video);
+        let busy_elsewhere = self.job.is_some() && !running_here;
+        ui.horizontal(|ui| {
+            let label = if self.analysis.is_some() { "Re-analyze" } else { "Analyze" };
+            if ui.add_enabled(self.job.is_none(), egui::Button::new(RichText::new(label).strong())).clicked() {
+                actions.push(Action::Analyze);
+            }
+            if running_here && ui.button("Cancel").clicked() {
+                actions.push(Action::Cancel);
+            }
+            if busy_elsewhere {
+                ui.label(RichText::new("Another video is being analyzed").weak());
+            }
+        });
+
+        egui::CollapsingHeader::new("Analysis settings").show(ui, |ui| {
+            let s = &mut self.cfg.settings;
+            egui::Grid::new("settings").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                ui.label("Sample every");
+                ui.add(egui::DragValue::new(&mut s.interval).range(1.0..=120.0).speed(0.5).suffix(" s"));
+                ui.end_row();
+                ui.label("Skip start / end");
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut s.skip_start).range(0.0..=600.0).suffix(" s"));
+                    ui.add(egui::DragValue::new(&mut s.skip_end).range(0.0..=600.0).suffix(" s"));
+                });
+                ui.end_row();
+                ui.label("Min gap between candidates");
+                ui.add(egui::DragValue::new(&mut s.min_gap).range(0.0..=600.0).suffix(" s"));
+                ui.end_row();
+                ui.label("Candidates");
+                ui.add(egui::DragValue::new(&mut s.candidates).range(1..=48));
+                ui.end_row();
+                ui.label("Parallel decoders");
+                ui.add(egui::DragValue::new(&mut s.workers).range(1..=32));
+                ui.end_row();
+                ui.label("Hardware decode");
+                ui.checkbox(&mut s.hwaccel, "VideoToolbox");
+                ui.end_row();
+                ui.label("Output folder");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(self.cfg.output_dir.to_string_lossy()).small());
+                    if ui.small_button("Change").clicked() {
+                        actions.push(Action::ChooseOutput);
+                    }
+                });
+                ui.end_row();
+            });
+            if ui.small_button("Restore defaults").clicked() {
+                *s = Settings::default();
+            }
+        });
+
+        if let Some(job) = self.job.as_ref().filter(|j| j.video == video) {
+            ui.add_space(6.0);
+            let frac = if job.total > 0 { job.done as f32 / job.total as f32 } else { 0.0 };
+            let elapsed = job.started.elapsed().as_secs_f32();
+            let eta = if job.done > 0 && job.done < job.total {
+                format!(" · ~{:.0}s left", elapsed / job.done as f32 * (job.total - job.done) as f32)
+            } else {
+                String::new()
+            };
+            ui.add(egui::ProgressBar::new(frac).text(format!(
+                "{} · {}/{} · {:.0}s{}",
+                job.stage, job.done, job.total, elapsed, eta
+            )));
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+
+        ui.add_space(8.0);
+        let Some(a) = &self.analysis else { return };
+        let dir = analysis::out_dir(&self.cfg.output_dir, &video);
+        let files: Vec<PathBuf> = a.candidates.iter().map(|c| dir.join(&c.preview_file)).collect();
+        for f in &files {
+            self.request_texture(f);
+        }
+        let Some(a) = &self.analysis else { return };
+
+        // Arrow keys move the selection through the candidates
+        let (left, right) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+        if !ui.ctx().egui_wants_keyboard_input() {
+            if left && a.selected > 0 {
+                actions.push(Action::PickCandidate(a.selected - 1));
+            }
+            if right && a.selected + 1 < a.candidates.len() {
+                actions.push(Action::PickCandidate(a.selected + 1));
+            }
+        }
+
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let spacing = 10.0;
+            let avail = ui.available_width();
+            let cols = ((avail + spacing) / (240.0 + spacing)).floor().max(1.0) as usize;
+            let card_w = (avail - spacing * (cols as f32 - 1.0)) / cols as f32;
+            let img_size = Vec2::new(card_w, card_w * 9.0 / 16.0);
+            ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
+
+            for (row, chunk) in a.candidates.chunks(cols).enumerate() {
+                ui.horizontal(|ui| {
+                    for (j, c) in chunk.iter().enumerate() {
+                        let i = row * cols + j;
+                        ui.vertical(|ui| {
+                            ui.set_width(card_w);
+                            let key = files[i].to_string_lossy();
+                            let (rect, resp) = match self.textures.get(key.as_ref()) {
+                                Some(tex) => {
+                                    let r = ui.add(egui::Image::new((tex.id(), img_size)).corner_radius(4).sense(Sense::click()));
+                                    (r.rect, r)
+                                }
+                                None => {
+                                    let (rect, r) = ui.allocate_exact_size(img_size, Sense::click());
+                                    ui.painter().rect_filled(rect, 4, Color32::from_gray(30));
+                                    (rect, r)
+                                }
+                            };
+                            let is_sel = i == a.selected;
+                            if is_sel {
+                                ui.painter().rect_stroke(rect, 4, Stroke::new(3.0, ACCENT), StrokeKind::Outside);
+                            } else if resp.hovered() {
+                                ui.painter().rect_stroke(rect, 4, Stroke::new(1.5, Color32::from_gray(160)), StrokeKind::Outside);
+                            }
+                            if resp.clicked() {
+                                actions.push(Action::PickCandidate(i));
+                            }
+                            let tag = if c.manual { "manual".to_string() } else { format!("#{}", i + 1) };
+                            let mut text = RichText::new(format!("{tag}  {}", fmt_ts(c.t)));
+                            if is_sel {
+                                text = text.color(ACCENT).strong();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(text);
+                                if !c.manual {
+                                    ui.label(RichText::new(format!("score {:.2}", c.score)).small().weak());
+                                }
+                                if i == 0 {
+                                    ui.label(RichText::new("AUTO").small().color(Color32::LIGHT_GREEN));
+                                }
+                            })
+                            .response
+                            .on_hover_text(c.metrics.as_ref().map_or(String::new(), |m| {
+                                format!(
+                                    "sharpness {:.0}\ncolorfulness {:.0}\nbrightness {:.0}\ncontrast {:.0}\nui lines {}\nsubtitle glyphs {}",
+                                    m.sharpness, m.colorfulness, m.brightness, m.contrast, m.ui_lines, m.subtitle_glyphs
+                                )
+                            }));
+                        });
+                    }
+                });
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.handle_messages();
+        let mut actions = Vec::new();
+
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&self.status).small());
+            });
+        });
+        egui::Panel::left("videos").default_size(280.0).show(ui, |ui| {
+            self.videos_panel(ui, &mut actions);
+        });
+        egui::Panel::right("thumbnail").default_size(440.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.thumbnail_panel(ui, &mut actions));
+        });
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            self.main_panel(ui, &mut actions);
+        });
+
+        for a in actions {
+            self.apply(a);
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.cfg);
+    }
+}
