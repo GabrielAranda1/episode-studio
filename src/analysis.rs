@@ -69,6 +69,36 @@ pub fn out_dir(root: &Path, video: &Path) -> PathBuf {
 }
 
 pub const THUMBNAIL_FILE: &str = "thumbnail.jpg";
+
+/// Candidate frames (full-res PNGs and grid previews) of an analysis. Safe to
+/// delete once the episode is published: the final thumbnail stays.
+const FRAME_DIRS: [&str; 2] = ["frames", "previews"];
+
+pub fn has_frames(dir: &Path) -> bool {
+    FRAME_DIRS.iter().any(|d| dir.join(d).is_dir())
+}
+
+/// Bytes used by the candidate frames of an analysis.
+pub fn frames_bytes(dir: &Path) -> u64 {
+    FRAME_DIRS
+        .iter()
+        .filter_map(|d| fs::read_dir(dir.join(d)).ok())
+        .flatten()
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Deletes the candidate frames, keeping analysis.json and the thumbnail.
+pub fn clear_frames(dir: &Path) -> Result<()> {
+    for d in FRAME_DIRS {
+        match fs::remove_dir_all(dir.join(d)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 const ANALYSIS_FILE: &str = "analysis.json";
 
 impl Analysis {

@@ -112,6 +112,9 @@ struct Job {
 enum Action {
     Select(PathBuf),
     SelectSeries(String),
+    AskClearFrames(Vec<PathBuf>),
+    ClearFrames(Vec<PathBuf>),
+    CancelClearFrames,
     SaveSeries,
     Copy(String, &'static str),
     YtConnect,
@@ -147,6 +150,13 @@ pub struct App {
     videos_error: Option<String>,
     listing: bool,
     analyzed: HashSet<PathBuf>,
+    /// Analyzed recordings whose file is gone from the raw folder (deleted after
+    /// publishing). Shown read-only from what was saved in the output folder.
+    archived: Vec<VideoEntry>,
+    /// Bytes of candidate frames per archived recording
+    frames_bytes: HashMap<PathBuf, u64>,
+    /// Recordings waiting for the user to confirm deleting their frames
+    confirm_clear: Option<Vec<PathBuf>>,
 
     selected: Option<PathBuf>,
     analysis: Option<Analysis>,
@@ -196,6 +206,9 @@ impl App {
             videos_error: None,
             listing: false,
             analyzed: HashSet::new(),
+            archived: Vec::new(),
+            frames_bytes: HashMap::new(),
+            confirm_clear: None,
             selected: None,
             analysis: None,
             job: None,
@@ -264,6 +277,81 @@ impl App {
             .filter(|v| Analysis::exists(&self.out_dir(&v.path)))
             .map(|v| v.path.clone())
             .collect();
+    }
+
+    /// Finds analyses whose recording came from the current raw folder but is no
+    /// longer in it. Only runs after a successful listing, so an unmounted share
+    /// never makes everything look archived.
+    fn scan_archived(&mut self) {
+        self.archived.clear();
+        self.frames_bytes.clear();
+        let Ok(entries) = std::fs::read_dir(&self.cfg.output_dir) else { return };
+        for e in entries.flatten() {
+            let dir = e.path();
+            let Ok(a) = Analysis::load(&dir) else { continue };
+            let Some(name) = a.video.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+            if a.video.parent() != Some(self.cfg.source_dir.as_path()) || self.videos.iter().any(|v| v.name == name) {
+                continue;
+            }
+            let modified = std::fs::metadata(dir.join(analysis::THUMBNAIL_FILE))
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            self.frames_bytes.insert(a.video.clone(), analysis::frames_bytes(&dir));
+            self.archived.push(VideoEntry { path: a.video.clone(), name, size: 0, modified });
+        }
+        self.archived.sort_by(|a, b| b.modified.cmp(&a.modified));
+    }
+
+    fn is_archived(&self, video: &Path) -> bool {
+        self.archived.iter().any(|v| v.path == video)
+    }
+
+    fn clear_frames(&mut self, recs: &[PathBuf]) {
+        let mut freed = 0;
+        let mut failed = Vec::new();
+        for r in recs {
+            let dir = self.out_dir(r);
+            match analysis::clear_frames(&dir) {
+                Ok(()) => {
+                    freed += self.frames_bytes.insert(r.clone(), 0).unwrap_or(0);
+                    let prefix = dir.to_string_lossy().into_owned();
+                    self.textures.retain(|k, _| !k.starts_with(&prefix) || k.contains(analysis::THUMBNAIL_FILE));
+                    self.requested.retain(|k| !k.starts_with(&prefix) || k.contains(analysis::THUMBNAIL_FILE));
+                }
+                Err(e) => failed.push(format!("{}: {e}", r.file_name().unwrap_or_default().to_string_lossy())),
+            }
+        }
+        self.status = if failed.is_empty() {
+            format!("Cleared frames of {} recording(s), freed {}", recs.len(), fmt_size(freed))
+        } else {
+            format!("Could not clear frames: {}", failed.join("; "))
+        };
+    }
+
+    /// "Clear frames" button with an inline confirmation step.
+    fn clear_frames_ui(&self, ui: &mut egui::Ui, recs: Vec<PathBuf>, actions: &mut Vec<Action>) {
+        let bytes: u64 = recs.iter().filter_map(|r| self.frames_bytes.get(r)).sum();
+        if bytes == 0 {
+            ui.label(RichText::new("Candidate frames cleared; only the final thumbnail is kept.").small().weak());
+            return;
+        }
+        if self.confirm_clear.as_ref() == Some(&recs) {
+            ui.label(format!("Delete {} of candidate frames? The final thumbnail stays.", fmt_size(bytes)));
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Delete").color(Color32::LIGHT_RED)).clicked() {
+                    actions.push(Action::ClearFrames(recs.clone()));
+                }
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CancelClearFrames);
+                }
+            });
+        } else if ui
+            .button(format!("Clear frames ({})", fmt_size(bytes)))
+            .on_hover_text("Delete the candidate frames and keep only the final thumbnail")
+            .clicked()
+        {
+            actions.push(Action::AskClearFrames(recs));
+        }
     }
 
     fn select(&mut self, path: PathBuf) {
@@ -524,9 +612,12 @@ impl App {
                             self.videos = v;
                             self.videos_error = None;
                             self.update_analyzed();
+                            self.scan_archived();
                         }
                         Err(e) => {
                             self.videos.clear();
+                            // An unreachable share is not the same as deleted files
+                            self.archived.clear();
                             self.videos_error = Some(e);
                         }
                     }
@@ -646,6 +737,12 @@ impl App {
                 self.selected_series = None;
                 self.select(p);
             }
+            Action::AskClearFrames(recs) => self.confirm_clear = Some(recs),
+            Action::CancelClearFrames => self.confirm_clear = None,
+            Action::ClearFrames(recs) => {
+                self.confirm_clear = None;
+                self.clear_frames(&recs);
+            }
             Action::SelectSeries(key) => {
                 self.preview_part = None;
                 self.selected_series = Some(key);
@@ -725,6 +822,7 @@ impl App {
                     self.cfg.output_dir = d;
                     self.series = SeriesStore::load(&self.cfg.output_dir);
                     self.yt_links = Links::load(&self.cfg.output_dir);
+                    self.scan_archived();
                     self.update_analyzed();
                     if let Some(sel) = self.selected.take() {
                         self.select(sel);
@@ -772,45 +870,62 @@ impl App {
             ui.label("No videos found in this folder.");
         }
 
+        let (archived, active): (Vec<Group>, Vec<Group>) =
+            self.groups().into_iter().partition(|g| g.episodes.iter().all(|(_, v)| self.is_archived(&v.path)));
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for g in self.groups() {
-                let cfg = self.series.series.get(&g.key);
-                let is_sel = self.selected_series.as_ref() == Some(&g.key);
-                let finished = cfg.is_some_and(|c| c.final_part.is_some());
-                let header = format!(
-                    "{}  ({}{})",
-                    series::title_case(&g.key),
-                    g.episodes.len(),
-                    if finished { " · finished" } else { "" }
-                );
-                if ui.selectable_label(is_sel, RichText::new(header).strong())
-                    .on_hover_text("Edit the title and description shared by this series")
-                    .clicked()
-                {
-                    actions.push(Action::SelectSeries(g.key.clone()));
-                }
-                for (part, v) in &g.episodes {
-                    let selected = self.selected.as_ref() == Some(&v.path) && self.selected_series.is_none();
-                    let analyzing = self.job.as_ref().is_some_and(|j| j.video == v.path);
-                    let mark = if analyzing {
-                        "◌"
-                    } else if self.analyzed.contains(&v.path) {
-                        "✔"
-                    } else {
-                        "  "
-                    };
-                    let label = match part {
-                        Some(n) => format!("    {mark} Part {n}  ·  {}", v.name),
-                        None => format!("    {mark} {}", v.name),
-                    };
-                    let resp = ui.selectable_label(selected, label).on_hover_text(fmt_size(v.size));
-                    if resp.clicked() {
-                        actions.push(Action::Select(v.path.clone()));
-                    }
-                }
-                ui.add_space(6.0);
+            for g in &active {
+                self.group_rows(ui, g, actions);
+            }
+            if !archived.is_empty() {
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(RichText::new(format!("Archived ({})", archived.len())).weak())
+                    .id_salt("archived_groups")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Recordings deleted from the raw folder").small().weak());
+                        for g in &archived {
+                            self.group_rows(ui, g, actions);
+                        }
+                    });
             }
         });
+    }
+
+    fn group_rows(&self, ui: &mut egui::Ui, g: &Group, actions: &mut Vec<Action>) {
+        let cfg = self.series.series.get(&g.key);
+        let is_sel = self.selected_series.as_ref() == Some(&g.key);
+        let finished = cfg.is_some_and(|c| c.final_part.is_some());
+        let header = format!(
+            "{}  ({}{})",
+            series::title_case(&g.key),
+            g.episodes.len(),
+            if finished { " · finished" } else { "" }
+        );
+        if ui.selectable_label(is_sel, RichText::new(header).strong()).clicked() {
+            actions.push(Action::SelectSeries(g.key.clone()));
+        }
+        for (part, v) in &g.episodes {
+            let selected = self.selected.as_ref() == Some(&v.path) && self.selected_series.is_none();
+            let archived = self.is_archived(&v.path);
+            let analyzing = self.job.as_ref().is_some_and(|j| j.video == v.path);
+            let mark = if analyzing {
+                "◌"
+            } else if archived || self.analyzed.contains(&v.path) {
+                "✔"
+            } else {
+                "  "
+            };
+            let label = match part {
+                Some(n) => format!("    {mark} Part {n}  ·  {}", v.name),
+                None => format!("    {mark} {}", v.name),
+            };
+            let text = if archived { RichText::new(label).weak() } else { RichText::new(label) };
+            let hover = if archived { "Archived: deleted from the raw folder".to_string() } else { fmt_size(v.size) };
+            if ui.selectable_label(selected, text).on_hover_text(hover).clicked() {
+                actions.push(Action::Select(v.path.clone()));
+            }
+        }
+        ui.add_space(6.0);
     }
 
     fn youtube_section(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -918,7 +1033,7 @@ impl App {
     /// (most recently modified first); parts are sorted by number.
     fn groups(&self) -> Vec<Group> {
         let mut groups: Vec<Group> = Vec::new();
-        for v in &self.videos {
+        for v in self.videos.iter().chain(&self.archived) {
             let (key, part) = series::parse_name(&v.name);
             match groups.iter_mut().find(|g| g.key == key) {
                 Some(g) => g.episodes.push((part, v.clone())),
@@ -936,6 +1051,10 @@ impl App {
             ui.label("This series has no recordings in the current folder.");
             return;
         };
+        if group.episodes.iter().all(|(_, v)| self.is_archived(&v.path)) {
+            self.archived_series_panel(ui, key, &group, actions);
+            return;
+        }
         let parts: Vec<u32> = group.episodes.iter().filter_map(|(p, _)| *p).collect();
         let cfg = self.series.series.entry(key.to_string()).or_insert_with(|| SeriesConfig::new_for(key));
         let before = cfg.clone();
@@ -1088,6 +1207,26 @@ impl App {
         }
     }
 
+    /// Read-only summary of a series whose recordings were all deleted.
+    fn archived_series_panel(&self, ui: &mut egui::Ui, key: &str, group: &Group, actions: &mut Vec<Action>) {
+        let cfg = self.series.get_or_default(key);
+        ui.heading(format!("{}  ·  {} recordings · archived", series::title_case(key), group.episodes.len()));
+        ui.label(RichText::new("The recordings were deleted from the raw folder. Saved thumbnails and titles are kept read-only.").weak());
+        ui.add_space(8.0);
+        egui::Grid::new("archived_series").num_columns(3).striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
+            for (part, v) in &group.episodes {
+                ui.label(part.map_or("-".into(), |p| format!("Part {p}")));
+                ui.label(RichText::new(cfg.title(*part)).strong());
+                let bytes = self.frames_bytes.get(&v.path).copied().unwrap_or(0);
+                ui.label(RichText::new(if bytes > 0 { format!("frames {}", fmt_size(bytes)) } else { "frames cleared".into() }).small().weak());
+                ui.end_row();
+            }
+        });
+        ui.add_space(10.0);
+        let recs: Vec<PathBuf> = group.episodes.iter().map(|(_, v)| v.path.clone()).collect();
+        self.clear_frames_ui(ui, recs, actions);
+    }
+
     /// Title/description of the selected recording, rendered from its series.
     fn episode_metadata(&self, video: &Path) -> Option<(String, Option<u32>, String, String)> {
         let name = video.file_name()?.to_string_lossy();
@@ -1130,6 +1269,19 @@ impl App {
                 ui.spinner();
             }
         });
+
+        if let Some(video) = self.selected.clone().filter(|v| self.is_archived(v)) {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Archived: the recording was deleted from the raw folder, so this episode is read-only.").small().weak());
+            ui.add_space(6.0);
+            self.clear_frames_ui(ui, vec![video.clone()], actions);
+            ui.add_space(8.0);
+            if ui.button("Reveal thumbnail in Finder").clicked() {
+                actions.push(Action::Reveal(self.out_dir(&video).join(analysis::THUMBNAIL_FILE)));
+            }
+            return;
+        }
+        let Some(a) = &mut self.analysis else { return };
 
         ui.add_space(8.0);
         ui.label(RichText::new("Sanitize").strong());
@@ -1193,20 +1345,25 @@ impl App {
             }
         });
 
+        let archived = self.is_archived(&video);
         let running_here = self.job.as_ref().is_some_and(|j| j.video == video);
         let busy_elsewhere = self.job.is_some() && !running_here;
-        ui.horizontal(|ui| {
-            let label = if self.analysis.is_some() { "Re-analyze" } else { "Analyze" };
-            if ui.add_enabled(self.job.is_none(), egui::Button::new(RichText::new(label).strong())).clicked() {
-                actions.push(Action::Analyze);
-            }
-            if running_here && ui.button("Cancel").clicked() {
-                actions.push(Action::Cancel);
-            }
-            if busy_elsewhere {
-                ui.label(RichText::new("Another video is being analyzed").weak());
-            }
-        });
+        if archived {
+            ui.label(RichText::new("Archived · the recording was deleted from the raw folder").weak());
+        } else {
+            ui.horizontal(|ui| {
+                let label = if self.analysis.is_some() { "Re-analyze" } else { "Analyze" };
+                if ui.add_enabled(self.job.is_none(), egui::Button::new(RichText::new(label).strong())).clicked() {
+                    actions.push(Action::Analyze);
+                }
+                if running_here && ui.button("Cancel").clicked() {
+                    actions.push(Action::Cancel);
+                }
+                if busy_elsewhere {
+                    ui.label(RichText::new("Another video is being analyzed").weak());
+                }
+            });
+        }
 
         if let Some((key, _part, title, desc)) = self.episode_metadata(&video) {
             ui.add_space(4.0);
@@ -1220,7 +1377,7 @@ impl App {
                     if ui.small_button("Copy description").clicked() {
                         actions.push(Action::Copy(desc.clone(), "description"));
                     }
-                    if ui.small_button("Edit series").clicked() {
+                    if !archived && ui.small_button("Edit series").clicked() {
                         actions.push(Action::SelectSeries(key.clone()));
                     }
                 });
@@ -1231,48 +1388,52 @@ impl App {
                 if !desc.is_empty() {
                     egui::CollapsingHeader::new("Description").id_salt("ep_desc").show(ui, |ui| ui.label(&desc));
                 }
-                ui.separator();
-                self.youtube_episode_block(ui, &video, &title, &desc, actions);
+                if !archived {
+                    ui.separator();
+                    self.youtube_episode_block(ui, &video, &title, &desc, actions);
+                }
             });
         }
 
-        egui::CollapsingHeader::new("Analysis settings").show(ui, |ui| {
-            let s = &mut self.cfg.settings;
-            egui::Grid::new("settings").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
-                ui.label("Sample every");
-                ui.add(egui::DragValue::new(&mut s.interval).range(1.0..=120.0).speed(0.5).suffix(" s"));
-                ui.end_row();
-                ui.label("Skip start / end");
-                ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(&mut s.skip_start).range(0.0..=600.0).suffix(" s"));
-                    ui.add(egui::DragValue::new(&mut s.skip_end).range(0.0..=600.0).suffix(" s"));
+        if !archived {
+            egui::CollapsingHeader::new("Analysis settings").show(ui, |ui| {
+                let s = &mut self.cfg.settings;
+                egui::Grid::new("settings").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                    ui.label("Sample every");
+                    ui.add(egui::DragValue::new(&mut s.interval).range(1.0..=120.0).speed(0.5).suffix(" s"));
+                    ui.end_row();
+                    ui.label("Skip start / end");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut s.skip_start).range(0.0..=600.0).suffix(" s"));
+                        ui.add(egui::DragValue::new(&mut s.skip_end).range(0.0..=600.0).suffix(" s"));
+                    });
+                    ui.end_row();
+                    ui.label("Min gap between candidates");
+                    ui.add(egui::DragValue::new(&mut s.min_gap).range(0.0..=600.0).suffix(" s"));
+                    ui.end_row();
+                    ui.label("Candidates");
+                    ui.add(egui::DragValue::new(&mut s.candidates).range(1..=48));
+                    ui.end_row();
+                    ui.label("Parallel decoders");
+                    ui.add(egui::DragValue::new(&mut s.workers).range(1..=32));
+                    ui.end_row();
+                    ui.label("Hardware decode");
+                    ui.checkbox(&mut s.hwaccel, "VideoToolbox");
+                    ui.end_row();
+                    ui.label("Output folder");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(self.cfg.output_dir.to_string_lossy()).small());
+                        if ui.small_button("Change").clicked() {
+                            actions.push(Action::ChooseOutput);
+                        }
+                    });
+                    ui.end_row();
                 });
-                ui.end_row();
-                ui.label("Min gap between candidates");
-                ui.add(egui::DragValue::new(&mut s.min_gap).range(0.0..=600.0).suffix(" s"));
-                ui.end_row();
-                ui.label("Candidates");
-                ui.add(egui::DragValue::new(&mut s.candidates).range(1..=48));
-                ui.end_row();
-                ui.label("Parallel decoders");
-                ui.add(egui::DragValue::new(&mut s.workers).range(1..=32));
-                ui.end_row();
-                ui.label("Hardware decode");
-                ui.checkbox(&mut s.hwaccel, "VideoToolbox");
-                ui.end_row();
-                ui.label("Output folder");
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(self.cfg.output_dir.to_string_lossy()).small());
-                    if ui.small_button("Change").clicked() {
-                        actions.push(Action::ChooseOutput);
-                    }
-                });
-                ui.end_row();
+                if ui.small_button("Restore defaults").clicked() {
+                    *s = Settings::default();
+                }
             });
-            if ui.small_button("Restore defaults").clicked() {
-                *s = Settings::default();
-            }
-        });
+        }
 
         if let Some(job) = self.job.as_ref().filter(|j| j.video == video) {
             ui.add_space(6.0);
@@ -1293,6 +1454,10 @@ impl App {
         ui.add_space(8.0);
         let Some(a) = &self.analysis else { return };
         let dir = analysis::out_dir(&self.cfg.output_dir, &video);
+        if archived && !analysis::has_frames(&dir) {
+            ui.label(RichText::new("Candidate frames were cleared. The final thumbnail is on the right.").weak());
+            return;
+        }
         let files: Vec<PathBuf> = a.candidates.iter().map(|c| dir.join(&c.preview_file)).collect();
         for f in &files {
             self.request_texture(f);
@@ -1301,7 +1466,7 @@ impl App {
 
         // Arrow keys move the selection through the candidates
         let (left, right) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
-        if self.viewer.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+        if !archived && self.viewer.is_none() && !ui.ctx().egui_wants_keyboard_input() {
             if left && a.selected > 0 {
                 actions.push(Action::PickCandidate(a.selected - 1));
             }
@@ -1343,11 +1508,13 @@ impl App {
                                 ui.painter().rect_stroke(rect, 4, Stroke::new(1.5, Color32::from_gray(160)), StrokeKind::Outside);
                             }
                             // The second click of a double-click also reports clicked()
-                            if resp.clicked() && !resp.double_clicked() {
+                            if !archived && resp.clicked() && !resp.double_clicked() {
                                 actions.push(Action::ClickCandidate(i));
                             }
                             if resp.double_clicked() {
-                                actions.push(Action::UndoClickPick);
+                                if !archived {
+                                    actions.push(Action::UndoClickPick);
+                                }
                                 actions.push(Action::OpenViewer(Viewer {
                                     title: format!("#{} · {} · full resolution", i + 1, fmt_ts(c.t)),
                                     full: Some(dir.join(&c.frame_file).to_string_lossy().into_owned()),
