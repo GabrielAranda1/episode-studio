@@ -4,6 +4,7 @@
 use crate::analysis::{self, Analysis, Progress, Settings};
 use crate::enhance::EnhanceParams;
 use crate::series::{self, SeriesConfig, SeriesStore};
+use crate::youtube::{self, Channel, Links, Upload};
 use crate::video::{self, VideoEntry, fmt_size, fmt_ts};
 use egui::{Color32, ColorImage, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,30 @@ enum Msg {
     Rendered(PathBuf, Result<Rendered, String>),
     Texture(String, ColorImage),
     ThumbTexture(PathBuf, ColorImage),
+    YtConnected(Result<(), YtError>),
+    YtSynced(Result<(Channel, Vec<Upload>), YtError>),
+    YtApplied(PathBuf, Result<String, YtError>),
+    YtBatchDone,
+}
+
+struct YtError {
+    not_connected: bool,
+    msg: String,
+}
+
+impl From<anyhow::Error> for YtError {
+    fn from(e: anyhow::Error) -> Self {
+        Self { not_connected: youtube::is_not_connected(&e), msg: e.to_string() }
+    }
+}
+
+/// Everything needed to push one recording's metadata to YouTube.
+struct YtJob {
+    recording: PathBuf,
+    video_id: String,
+    title: String,
+    description: String,
+    thumbnail: Option<PathBuf>,
 }
 
 struct Rendered {
@@ -78,6 +103,12 @@ enum Action {
     SelectSeries(String),
     SaveSeries,
     Copy(String, &'static str),
+    YtConnect,
+    YtDisconnect,
+    YtSync,
+    YtApply(Vec<PathBuf>),
+    YtLink(String, Option<String>),
+    OpenUrl(String),
     Analyze,
     Cancel,
     PickCandidate(usize),
@@ -118,6 +149,13 @@ pub struct App {
     series: SeriesStore,
     selected_series: Option<String>,
     preview_part: Option<u32>,
+
+    yt_connected: bool,
+    yt_channel: Option<Channel>,
+    yt_uploads: Vec<Upload>,
+    yt_busy: Option<String>,
+    yt_links: Links,
+    yt_results: HashMap<PathBuf, Result<String, String>>,
 }
 
 impl App {
@@ -125,6 +163,7 @@ impl App {
         let cfg: Config = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         let (tx, rx) = channel();
         let series = SeriesStore::load(&cfg.output_dir);
+        let yt_links = Links::load(&cfg.output_dir);
         let mut app = Self {
             cfg,
             tx,
@@ -148,7 +187,16 @@ impl App {
             series,
             selected_series: None,
             preview_part: None,
+            yt_connected: youtube::has_tokens(),
+            yt_channel: None,
+            yt_uploads: Vec::new(),
+            yt_busy: None,
+            yt_links,
+            yt_results: HashMap::new(),
         };
+        if app.yt_connected {
+            app.yt_sync();
+        }
         app.refresh_videos();
         // `--select <path>` opens with a recording selected (handy for scripting/screenshots)
         let args: Vec<String> = std::env::args().collect();
@@ -331,6 +379,105 @@ impl App {
         });
     }
 
+    fn yt_connect(&mut self) {
+        if !youtube::client_secret_path().exists() {
+            self.status = format!("OAuth client file not found at {}", youtube::client_secret_path().display());
+            return;
+        }
+        self.yt_busy = Some("Waiting for the browser sign-in".into());
+        self.spawn(|tx| {
+            let _ = tx.send(Msg::YtConnected(youtube::connect().map_err(YtError::from)));
+        });
+    }
+
+    fn yt_sync(&mut self) {
+        self.yt_busy = Some("Loading channel uploads".into());
+        self.spawn(|tx| {
+            let res = (|| {
+                let ch = youtube::channel()?;
+                let uploads = youtube::recent_uploads(&ch, 200)?;
+                Ok::<_, anyhow::Error>((ch, uploads))
+            })();
+            let _ = tx.send(Msg::YtSynced(res.map_err(YtError::from)));
+        });
+    }
+
+    /// The upload linked to a recording: a manual link wins over the
+    /// automatic match by original upload file name.
+    fn yt_upload_for(&self, recording_name: &str) -> Option<&Upload> {
+        if let Some(id) = self.yt_links.by_file.get(recording_name) {
+            return self.yt_uploads.iter().find(|u| &u.id == id);
+        }
+        youtube::match_upload(&self.yt_uploads, recording_name)
+    }
+
+    /// Builds the push job for a recording, or explains why it cannot be pushed.
+    fn yt_job_for(&self, recording: &Path) -> Result<YtJob, String> {
+        let name = recording.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let upload = self.yt_upload_for(&name).ok_or("not linked to a YouTube video")?;
+        let (key, part) = series::parse_name(&name);
+        if !self.series.series.contains_key(&key) {
+            return Err("set up the series title first".into());
+        }
+        let cfg = self.series.get_or_default(&key);
+        let (title, description) = (cfg.title(part), cfg.description(part));
+        let issues = series::validate(&title, &description);
+        if !issues.is_empty() {
+            return Err(issues.join("; "));
+        }
+        let thumb = self.out_dir(recording).join(analysis::THUMBNAIL_FILE);
+        Ok(YtJob {
+            recording: recording.to_path_buf(),
+            video_id: upload.id.clone(),
+            title,
+            description,
+            thumbnail: thumb.exists().then_some(thumb),
+        })
+    }
+
+    fn yt_apply(&mut self, recordings: Vec<PathBuf>) {
+        let mut jobs = Vec::new();
+        for r in recordings {
+            match self.yt_job_for(&r) {
+                Ok(j) => jobs.push(j),
+                Err(e) => {
+                    self.yt_results.insert(r, Err(e));
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        self.yt_busy = Some(format!("Updating {} video(s) on YouTube", jobs.len()));
+        let ctx = self.ctx.clone();
+        self.spawn(move |tx| {
+            for j in jobs {
+                let res = (|| {
+                    youtube::update_metadata(&j.video_id, &j.title, &j.description)?;
+                    let mut done = "title + description updated".to_string();
+                    if let Some(t) = &j.thumbnail {
+                        youtube::set_thumbnail(&j.video_id, t)?;
+                        done += " + thumbnail";
+                    } else {
+                        done += " (no thumbnail: analyze the recording first)";
+                    }
+                    Ok::<_, anyhow::Error>(done)
+                })();
+                let _ = tx.send(Msg::YtApplied(j.recording, res.map_err(YtError::from)));
+                ctx.request_repaint();
+            }
+            let _ = tx.send(Msg::YtBatchDone);
+        });
+    }
+
+    fn yt_error(&mut self, e: YtError) {
+        if e.not_connected {
+            self.yt_connected = false;
+            self.yt_channel = None;
+        }
+        self.status = format!("YouTube: {}", e.msg);
+    }
+
     fn handle_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -410,6 +557,43 @@ impl App {
                     let tex = self.ctx.load_texture(&key, img, TextureOptions::LINEAR);
                     self.textures.insert(key, tex);
                 }
+                Msg::YtConnected(res) => {
+                    self.yt_busy = None;
+                    match res {
+                        Ok(()) => {
+                            self.yt_connected = true;
+                            self.yt_sync();
+                        }
+                        Err(e) => self.yt_error(e),
+                    }
+                }
+                Msg::YtSynced(res) => {
+                    self.yt_busy = None;
+                    match res {
+                        Ok((ch, uploads)) => {
+                            self.status = format!("Loaded {} uploads from {}", uploads.len(), ch.title);
+                            self.yt_channel = Some(ch);
+                            self.yt_uploads = uploads;
+                        }
+                        Err(e) => self.yt_error(e),
+                    }
+                }
+                Msg::YtApplied(rec, res) => match res {
+                    Ok(msg) => {
+                        self.yt_results.insert(rec, Ok(msg));
+                    }
+                    Err(e) => {
+                        self.yt_results.insert(rec, Err(e.msg.clone()));
+                        self.yt_error(e);
+                    }
+                },
+                Msg::YtBatchDone => {
+                    self.yt_busy = None;
+                    // Refresh so "current title on YouTube" reflects the update
+                    if self.yt_connected {
+                        self.yt_sync();
+                    }
+                }
                 Msg::ThumbTexture(video, img) => {
                     if self.selected.as_ref() == Some(&video) {
                         self.thumb = Some(self.ctx.load_texture("thumb", img, TextureOptions::LINEAR));
@@ -433,6 +617,27 @@ impl App {
                 if let Err(e) = self.series.save(&self.cfg.output_dir) {
                     self.status = format!("Could not save series: {e}");
                 }
+            }
+            Action::YtConnect => self.yt_connect(),
+            Action::YtDisconnect => {
+                youtube::disconnect();
+                self.yt_connected = false;
+                self.yt_channel = None;
+                self.yt_uploads.clear();
+            }
+            Action::YtSync => self.yt_sync(),
+            Action::YtApply(recs) => self.yt_apply(recs),
+            Action::YtLink(file, id) => {
+                match id {
+                    Some(id) => self.yt_links.by_file.insert(file, id),
+                    None => self.yt_links.by_file.remove(&file),
+                };
+                if let Err(e) = self.yt_links.save(&self.cfg.output_dir) {
+                    self.status = format!("Could not save links: {e}");
+                }
+            }
+            Action::OpenUrl(url) => {
+                let _ = std::process::Command::new("open").arg(url).spawn();
             }
             Action::Copy(text, what) => {
                 self.ctx.copy_text(text);
@@ -467,6 +672,7 @@ impl App {
                 if let Some(d) = rfd::FileDialog::new().set_directory(&self.cfg.output_dir).pick_folder() {
                     self.cfg.output_dir = d;
                     self.series = SeriesStore::load(&self.cfg.output_dir);
+                    self.yt_links = Links::load(&self.cfg.output_dir);
                     self.update_analyzed();
                     if let Some(sel) = self.selected.take() {
                         self.select(sel);
@@ -496,6 +702,8 @@ impl App {
                 ui.spinner();
             }
         });
+        ui.separator();
+        self.youtube_section(ui, actions);
         ui.separator();
 
         if let Some(err) = &self.videos_error {
@@ -551,6 +759,107 @@ impl App {
                 ui.add_space(6.0);
             }
         });
+    }
+
+    fn youtube_section(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("YouTube").strong());
+            if let Some(busy) = &self.yt_busy {
+                ui.spinner();
+                ui.label(RichText::new(busy).small().weak());
+            }
+        });
+        if !self.yt_connected {
+            if ui.add_enabled(self.yt_busy.is_none(), egui::Button::new("Connect YouTube")).clicked() {
+                actions.push(Action::YtConnect);
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            let name = self.yt_channel.as_ref().map_or("Connected".to_string(), |c| c.title.clone());
+            ui.label(RichText::new(format!("▶ {name}")).color(Color32::LIGHT_RED));
+            ui.label(RichText::new(format!("{} uploads", self.yt_uploads.len())).small().weak());
+        });
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.yt_busy.is_none(), egui::Button::new("Sync")).clicked() {
+                actions.push(Action::YtSync);
+            }
+            if ui.small_button("Disconnect").clicked() {
+                actions.push(Action::YtDisconnect);
+            }
+        });
+    }
+
+    /// YouTube link status and push button for one recording.
+    fn youtube_episode_block(&self, ui: &mut egui::Ui, video: &Path, title: &str, desc: &str, actions: &mut Vec<Action>) {
+        if !self.yt_connected {
+            ui.label(RichText::new("Connect YouTube (left panel) to update this video on your channel.").small().weak());
+            return;
+        }
+        let name = video.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let manual = self.yt_links.by_file.contains_key(&name);
+        match self.yt_upload_for(&name) {
+            Some(u) => {
+                let up_to_date = u.title == title && u.description.trim() == desc.trim();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("On YouTube:").weak());
+                    ui.label(&u.title);
+                    ui.label(RichText::new(format!("· {}{}", u.privacy, if manual { " · linked manually" } else { "" })).small().weak());
+                    if ui.small_button("Open").clicked() {
+                        actions.push(Action::OpenUrl(format!("https://studio.youtube.com/video/{}/edit", u.id)));
+                    }
+                    if manual && ui.small_button("Unlink").clicked() {
+                        actions.push(Action::YtLink(name.clone(), None));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let job = self.yt_job_for(video);
+                    let label = if up_to_date { "Re-send to YouTube" } else { "Update on YouTube" };
+                    let btn = ui.add_enabled(job.is_ok() && self.yt_busy.is_none(), egui::Button::new(RichText::new(label).strong()));
+                    let btn = match &job {
+                        Err(e) => btn.on_disabled_hover_text(e),
+                        Ok(j) => btn.on_hover_text(if j.thumbnail.is_some() {
+                            "Sets title, description and thumbnail"
+                        } else {
+                            "Sets title and description (no thumbnail yet)"
+                        }),
+                    };
+                    if btn.clicked() {
+                        actions.push(Action::YtApply(vec![video.to_path_buf()]));
+                    }
+                    if up_to_date {
+                        ui.label(RichText::new("title and description match").small().color(Color32::LIGHT_GREEN));
+                    }
+                    if let Some(r) = self.yt_results.get(video) {
+                        match r {
+                            Ok(m) => ui.label(RichText::new(format!("✔ {m}")).small().color(Color32::LIGHT_GREEN)),
+                            Err(e) => ui.colored_label(Color32::LIGHT_RED, e),
+                        };
+                    }
+                });
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!(
+                        "Not found among the last {} uploads (matched by original file name).",
+                        self.yt_uploads.len()
+                    )).small().weak());
+                    egui::ComboBox::from_id_salt("yt_link").selected_text("Link to an upload…").width(260.0).show_ui(ui, |ui| {
+                        for u in self.yt_uploads.iter().take(50) {
+                            let label = format!(
+                                "{} · {}{}",
+                                u.title,
+                                u.privacy,
+                                u.file_name.as_deref().map_or(String::new(), |f| format!(" · {f}"))
+                            );
+                            if ui.selectable_label(false, label).clicked() {
+                                actions.push(Action::YtLink(name.clone(), Some(u.id.clone())));
+                            }
+                        }
+                    });
+                });
+            }
+        }
     }
 
     /// Groups the listed recordings into series. Series keep the listing order
@@ -646,6 +955,31 @@ impl App {
                 ui.end_row();
             }
         });
+
+        if self.yt_connected {
+            ui.add_space(8.0);
+            let recs: Vec<PathBuf> = group.episodes.iter().map(|(_, v)| v.path.clone()).collect();
+            let ready = recs.iter().filter(|r| self.yt_job_for(r).is_ok()).count();
+            ui.horizontal(|ui| {
+                let btn = ui.add_enabled(
+                    ready > 0 && self.yt_busy.is_none(),
+                    egui::Button::new(RichText::new(format!("Update {ready} linked part(s) on YouTube")).strong()),
+                );
+                if btn.clicked() {
+                    actions.push(Action::YtApply(recs.clone()));
+                }
+                ui.label(RichText::new(format!("{} of {} parts are linked to a video", ready, recs.len())).small().weak());
+            });
+            for r in &recs {
+                if let Some(res) = self.yt_results.get(r) {
+                    let name = r.file_name().unwrap_or_default().to_string_lossy();
+                    match res {
+                        Ok(m) => ui.label(RichText::new(format!("✔ {name}: {m}")).small().color(Color32::LIGHT_GREEN)),
+                        Err(e) => ui.colored_label(Color32::LIGHT_RED, format!("{name}: {e}")),
+                    };
+                }
+            }
+        }
 
         let part = self.preview_part.or(parts.first().copied());
         ui.add_space(10.0);
@@ -795,6 +1129,8 @@ impl App {
                 if !desc.is_empty() {
                     egui::CollapsingHeader::new("Description").id_salt("ep_desc").show(ui, |ui| ui.label(&desc));
                 }
+                ui.separator();
+                self.youtube_episode_block(ui, &video, &title, &desc, actions);
             });
         }
 

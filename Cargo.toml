@@ -5,11 +5,17 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 dirs = "7.0.0"
 eframe = { version = "0.38.1", features = ["persistence"] }
 egui = "0.38.1"
+form_urlencoded = "1.2.3"
+getrandom = "0.4.4"
 image = "0.25.10"
 imageproc = "0.27.0"
 rfd = "0.18.0"
+security-framework = "3.7.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
+ureq = { version = "3.6.0", features = ["json"] }

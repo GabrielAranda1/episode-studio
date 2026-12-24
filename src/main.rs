@@ -5,6 +5,7 @@ mod scoring;
 mod select;
 mod series;
 mod video;
+mod youtube;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
