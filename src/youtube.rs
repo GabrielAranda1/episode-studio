@@ -1,5 +1,5 @@
-//! YouTube Data API v3: OAuth (loopback + PKCE), token storage in the macOS
-//! Keychain, listing the channel's uploads and updating title/description/thumbnail.
+//! YouTube Data API v3: OAuth (loopback + PKCE), token storage in a
+//! user-only file, listing the channel's uploads and updating title/description/thumbnail.
 //!
 //! Videos are uploaded manually in YouTube Studio (API uploads from an unaudited
 //! project are locked private), then matched to local recordings by the original
@@ -19,8 +19,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SCOPE: &str = "https://www.googleapis.com/auth/youtube";
 const API: &str = "https://www.googleapis.com/youtube/v3";
-const KEYCHAIN_SERVICE: &str = "episode-studio";
-const KEYCHAIN_ACCOUNT: &str = "youtube-oauth";
 
 pub fn app_support_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_default().join("episode-studio")
@@ -28,6 +26,13 @@ pub fn app_support_dir() -> PathBuf {
 
 pub fn client_secret_path() -> PathBuf {
     app_support_dir().join("client_secret.json")
+}
+
+/// OAuth tokens live in a 0600 file (like gh and gcloud do). The Keychain was
+/// tried first, but macOS keeps re-prompting for ad-hoc signed builds because
+/// "Always Allow" cannot stick without a stable signing identity.
+fn token_path() -> PathBuf {
+    app_support_dir().join("youtube_token.json")
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -60,21 +65,23 @@ fn now() -> u64 {
 }
 
 fn load_tokens() -> Option<Tokens> {
-    let raw = security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).ok()?;
-    serde_json::from_slice(&raw).ok()
+    serde_json::from_slice(&std::fs::read(token_path()).ok()?).ok()
 }
 
 fn store_tokens(t: &Tokens) -> Result<()> {
-    security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &serde_json::to_vec(t)?)
-        .map_err(|e| anyhow!("keychain write failed: {e}"))
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(app_support_dir())?;
+    let tmp = token_path().with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(&serde_json::to_vec(t)?)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, token_path())?;
+    Ok(())
 }
 
 pub fn disconnect() {
-    let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
-}
-
-pub fn has_tokens() -> bool {
-    load_tokens().is_some()
+    let _ = std::fs::remove_file(token_path());
 }
 
 fn agent() -> ureq::Agent {
