@@ -292,7 +292,12 @@ impl App {
     }
 
     fn request_texture(&mut self, file: &Path) {
-        let key = file.to_string_lossy().into_owned();
+        self.request_texture_as(file, file.to_string_lossy().into_owned());
+    }
+
+    /// Loads `file` into the texture cache under `key` (use a key that changes
+    /// when the file does, e.g. with its mtime, for files that get rewritten).
+    fn request_texture_as(&mut self, file: &Path, key: String) {
         if self.textures.contains_key(&key) || !self.requested.insert(key.clone()) {
             return;
         }
@@ -986,8 +991,9 @@ impl App {
                 let issues = series::validate(&title, &desc);
                 ui.label(part.map_or("-".into(), |p| format!("Part {p}")));
                 ui.label(RichText::new(&v.name).weak());
+                let active = *part == self.preview_part.or(parts.first().copied());
                 let t = ui.label(RichText::new(&title).strong());
-                if *part == self.preview_part.or(parts.first().copied()) {
+                if active {
                     t.highlight();
                 }
                 ui.horizontal(|ui| {
@@ -995,12 +1001,65 @@ impl App {
                     if !issues.is_empty() {
                         ui.colored_label(Color32::LIGHT_RED, issues.join("; "));
                     }
-                    if ui.small_button("Preview").clicked() {
+                    if ui.selectable_label(active, "Preview").on_hover_text("Show this part as it will look on YouTube").clicked() {
                         self.preview_part = *part;
                     }
                 });
                 ui.end_row();
             }
+        });
+
+        let part = self.preview_part.or(parts.first().copied());
+        let Some((_, video)) = group.episodes.iter().find(|(p, _)| *p == part).or(group.episodes.first()) else {
+            return;
+        };
+        let title = cfg.title(part);
+        let desc = cfg.description(part);
+        let thumb = self.out_dir(&video.path).join(analysis::THUMBNAIL_FILE);
+        // The thumbnail is rewritten on every pick, so key the cache by mtime
+        let thumb_key = std::fs::metadata(&thumb)
+            .and_then(|m| m.modified())
+            .ok()
+            .map(|t| format!("{}#{:?}", thumb.display(), t));
+        if let Some(k) = &thumb_key {
+            self.request_texture_as(&thumb, k.clone());
+        }
+
+        ui.add_space(12.0);
+        ui.label(RichText::new(format!(
+            "Preview{}  ·  {}",
+            part.map_or(String::new(), |p| format!(" · Part {p}")),
+            video.name
+        )).strong());
+        egui::Frame::group(ui.style()).inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                let size = Vec2::new(320.0, 180.0);
+                match thumb_key.as_ref().and_then(|k| self.textures.get(k)) {
+                    Some(tex) => {
+                        ui.add(egui::Image::new((tex.id(), size)).corner_radius(6));
+                    }
+                    None => {
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        ui.painter().rect_filled(rect, 6, Color32::from_gray(30));
+                        let msg = if thumb_key.is_some() { "Loading…" } else { "No thumbnail yet\n(analyze this recording)" };
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(13.0), Color32::GRAY);
+                    }
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&title).strong().size(17.0));
+                    ui.add_space(6.0);
+                    ui.label(if desc.is_empty() { RichText::new("(no description)").weak() } else { RichText::new(&desc) });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!(
+                        "title {}/{} · description {}/{} chars",
+                        title.chars().count(),
+                        series::TITLE_MAX,
+                        desc.chars().count(),
+                        series::DESCRIPTION_MAX
+                    )).small().weak());
+                });
+            });
         });
 
         if self.yt_connected {
@@ -1027,19 +1086,6 @@ impl App {
                 }
             }
         }
-
-        let part = self.preview_part.or(parts.first().copied());
-        ui.add_space(10.0);
-        ui.label(RichText::new(format!(
-            "Description preview{}",
-            part.map_or(String::new(), |p| format!(" · Part {p}"))
-        )).strong());
-        let desc = cfg.description(part);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(if desc.is_empty() { RichText::new("(empty)").weak() } else { RichText::new(&desc) });
-        });
-        ui.label(RichText::new(format!("{}/{} chars", desc.chars().count(), series::DESCRIPTION_MAX)).small().weak());
     }
 
     /// Title/description of the selected recording, rendered from its series.
