@@ -89,6 +89,17 @@ struct Group {
     episodes: Vec<(Option<u32>, VideoEntry)>,
 }
 
+/// Full-window image preview opened by double-clicking a frame.
+struct Viewer {
+    title: String,
+    /// Texture key of the full-resolution image (loaded on demand)
+    full: Option<String>,
+    /// Shown while `full` loads
+    fallback: Option<String>,
+    /// Show the rendered thumbnail texture instead of a file
+    thumbnail: bool,
+}
+
 struct Job {
     video: PathBuf,
     cancel: Arc<AtomicBool>,
@@ -109,9 +120,14 @@ enum Action {
     YtApply(Vec<PathBuf>),
     YtLink(String, Option<String>),
     OpenUrl(String),
+    OpenViewer(Viewer),
     Analyze,
     Cancel,
     PickCandidate(usize),
+    /// Single click on a card; remembers the previous pick so a double-click
+    /// (open the viewer) can undo it
+    ClickCandidate(usize),
+    UndoClickPick,
     UseTimestamp,
     Rerender,
     Refresh,
@@ -156,11 +172,18 @@ pub struct App {
     yt_busy: Option<String>,
     yt_links: Links,
     yt_results: HashMap<PathBuf, Result<String, String>>,
+
+    viewer: Option<Viewer>,
+    click_pick_undo: Option<usize>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let cfg: Config = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let mut cfg: Config = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        // Saved configs carry the old built-in defaults; move them to the new ones
+        if cfg.enhance == EnhanceParams::LEGACY_DEFAULT {
+            cfg.enhance = EnhanceParams::default();
+        }
         let (tx, rx) = channel();
         let series = SeriesStore::load(&cfg.output_dir);
         let yt_links = Links::load(&cfg.output_dir);
@@ -187,14 +210,17 @@ impl App {
             series,
             selected_series: None,
             preview_part: None,
-            yt_connected: youtube::has_tokens(),
+            // Known after the first sync, which reads the token file off the UI thread
+            yt_connected: false,
             yt_channel: None,
             yt_uploads: Vec::new(),
             yt_busy: None,
             yt_links,
             yt_results: HashMap::new(),
+            viewer: None,
+            click_pick_undo: None,
         };
-        if app.yt_connected {
+        if youtube::client_secret_path().exists() {
             app.yt_sync();
         }
         app.refresh_videos();
@@ -472,8 +498,13 @@ impl App {
 
     fn yt_error(&mut self, e: YtError) {
         if e.not_connected {
+            let was_connected = self.yt_connected;
             self.yt_connected = false;
             self.yt_channel = None;
+            if !was_connected {
+                // Startup check without a stored sign-in: nothing to report
+                return;
+            }
         }
         self.status = format!("YouTube: {}", e.msg);
     }
@@ -571,6 +602,7 @@ impl App {
                     self.yt_busy = None;
                     match res {
                         Ok((ch, uploads)) => {
+                            self.yt_connected = true;
                             self.status = format!("Loaded {} uploads from {}", uploads.len(), ch.title);
                             self.yt_channel = Some(ch);
                             self.yt_uploads = uploads;
@@ -636,6 +668,12 @@ impl App {
                     self.status = format!("Could not save links: {e}");
                 }
             }
+            Action::OpenViewer(v) => {
+                if let Some(key) = &v.full {
+                    self.request_texture(Path::new(key));
+                }
+                self.viewer = Some(v);
+            }
             Action::OpenUrl(url) => {
                 let _ = std::process::Command::new("open").arg(url).spawn();
             }
@@ -648,6 +686,15 @@ impl App {
                 if let Some(job) = &mut self.job {
                     job.cancel.store(true, Ordering::Relaxed);
                     job.stage = "Cancelling".into();
+                }
+            }
+            Action::ClickCandidate(i) => {
+                self.click_pick_undo = self.analysis.as_ref().map(|a| a.selected);
+                self.apply(Action::PickCandidate(i));
+            }
+            Action::UndoClickPick => {
+                if let Some(prev) = self.click_pick_undo.take() {
+                    self.apply(Action::PickCandidate(prev));
                 }
             }
             Action::PickCandidate(i) => {
@@ -1014,7 +1061,16 @@ impl App {
         let w = ui.available_width();
         let size = Vec2::new(w, w * 9.0 / 16.0);
         if let Some(tex) = &self.thumb {
-            ui.add(egui::Image::new((tex.id(), size)).corner_radius(4));
+            let r = ui.add(egui::Image::new((tex.id(), size)).corner_radius(4).sense(Sense::click()))
+                .on_hover_text("Double-click to view large");
+            if r.double_clicked() {
+                actions.push(Action::OpenViewer(Viewer {
+                    title: "Thumbnail (1280x720, as uploaded)".into(),
+                    full: None,
+                    fallback: None,
+                    thumbnail: true,
+                }));
+            }
         } else {
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             ui.painter().rect_filled(rect, 4, Color32::from_gray(30));
@@ -1199,7 +1255,7 @@ impl App {
 
         // Arrow keys move the selection through the candidates
         let (left, right) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
-        if !ui.ctx().egui_wants_keyboard_input() {
+        if self.viewer.is_none() && !ui.ctx().egui_wants_keyboard_input() {
             if left && a.selected > 0 {
                 actions.push(Action::PickCandidate(a.selected - 1));
             }
@@ -1240,8 +1296,18 @@ impl App {
                             } else if resp.hovered() {
                                 ui.painter().rect_stroke(rect, 4, Stroke::new(1.5, Color32::from_gray(160)), StrokeKind::Outside);
                             }
-                            if resp.clicked() {
-                                actions.push(Action::PickCandidate(i));
+                            // The second click of a double-click also reports clicked()
+                            if resp.clicked() && !resp.double_clicked() {
+                                actions.push(Action::ClickCandidate(i));
+                            }
+                            if resp.double_clicked() {
+                                actions.push(Action::UndoClickPick);
+                                actions.push(Action::OpenViewer(Viewer {
+                                    title: format!("#{} · {} · full resolution", i + 1, fmt_ts(c.t)),
+                                    full: Some(dir.join(&c.frame_file).to_string_lossy().into_owned()),
+                                    fallback: Some(key.to_string()),
+                                    thumbnail: false,
+                                }));
                             }
                             let tag = if c.manual { "manual".to_string() } else { format!("#{}", i + 1) };
                             let mut text = RichText::new(format!("{tag}  {}", fmt_ts(c.t)));
@@ -1272,6 +1338,67 @@ impl App {
     }
 }
 
+impl App {
+    fn viewer_overlay(&mut self, ctx: &egui::Context) {
+        let Some(v) = &self.viewer else { return };
+        let tex = if v.thumbnail {
+            self.thumb.as_ref()
+        } else {
+            v.full.as_ref().and_then(|k| self.textures.get(k)).or_else(|| v.fallback.as_ref().and_then(|k| self.textures.get(k)))
+        };
+        let loading = !v.thumbnail && v.full.as_ref().is_some_and(|k| !self.textures.contains_key(k));
+        let title = v.title.clone();
+        let screen = ctx.content_rect();
+        // On macOS winit can deliver only the key-up for Escape, so accept either
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_released(egui::Key::Escape));
+
+        egui::Area::new(egui::Id::unique("image_viewer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_rect(screen, Sense::click());
+                ui.painter().rect_filled(screen, 0, Color32::from_black_alpha(250));
+                if let Some(tex) = tex {
+                    // Fit as large as the window allows
+                    let area = screen.shrink2(Vec2::new(24.0, 48.0));
+                    let tsize = tex.resolution_vec2();
+                    let scale = (area.width() / tsize.x).min(area.height() / tsize.y);
+                    let rect = egui::Rect::from_center_size(area.center(), tsize * scale);
+                    ui.painter().image(
+                        tex.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                let hint = if loading { "  ·  loading full resolution…" } else { "" };
+                ui.painter().text(
+                    screen.min + Vec2::new(16.0, 14.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{title}{hint}"),
+                    egui::FontId::proportional(15.0),
+                    Color32::WHITE,
+                );
+                ui.painter().text(
+                    egui::pos2(screen.max.x - 16.0, screen.min.y + 14.0),
+                    egui::Align2::RIGHT_TOP,
+                    "Esc or click to close",
+                    egui::FontId::proportional(13.0),
+                    Color32::GRAY,
+                );
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        if loading {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if close {
+            self.viewer = None;
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.handle_messages();
@@ -1291,6 +1418,8 @@ impl eframe::App for App {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             self.main_panel(ui, &mut actions);
         });
+
+        self.viewer_overlay(ui.ctx());
 
         for a in actions {
             self.apply(a);

@@ -17,9 +17,14 @@ pub struct EnhanceParams {
     pub autocontrast_cutoff: f32,
 }
 
+impl EnhanceParams {
+    /// Defaults before sharpen dropped from 90 to 35; used to migrate saved configs.
+    pub const LEGACY_DEFAULT: Self = Self { saturation: 1.25, contrast: 1.08, sharpen: 90.0, autocontrast_cutoff: 0.5 };
+}
+
 impl Default for EnhanceParams {
     fn default() -> Self {
-        Self { saturation: 1.25, contrast: 1.08, sharpen: 90.0, autocontrast_cutoff: 0.5 }
+        Self { saturation: 1.25, contrast: 1.08, sharpen: 35.0, autocontrast_cutoff: 0.5 }
     }
 }
 
